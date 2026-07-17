@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
@@ -8,6 +9,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/thread_status.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <ptrauth.h>
 #include <stdbool.h>
@@ -77,6 +79,30 @@ static NSArray<NSDictionary *> *managed_display_spaces(void) {
     return CFBridgingRelease(raw);
 }
 
+static NSString *main_display_uuid(void) {
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID());
+    if (!uuid) return nil;
+    CFStringRef uuid_string = CFUUIDCreateString(NULL, uuid);
+    CFRelease(uuid);
+    return uuid_string ? CFBridgingRelease(uuid_string) : nil;
+}
+
+static BOOL display_identifiers_match(NSString *left, NSString *right) {
+    if (!left || !right) return left == right;
+    if ([left isEqualToString:right]) return YES;
+
+    NSString *main_uuid = nil;
+    if ([left isEqualToString:@"Main"]) {
+        main_uuid = main_display_uuid();
+        return [main_uuid isEqualToString:right];
+    }
+    if ([right isEqualToString:@"Main"]) {
+        main_uuid = main_display_uuid();
+        return [main_uuid isEqualToString:left];
+    }
+    return NO;
+}
+
 static NSString *window_display_uuid(uint32_t wid) {
     CFStringRef display = SLSCopyManagedDisplayForWindow(CGSMainConnectionID(), wid);
     if (display) return CFBridgingRelease(display);
@@ -102,11 +128,113 @@ static NSArray<NSNumber *> *space_ids_for_window(uint32_t wid) {
     return CFBridgingRelease(raw);
 }
 
+typedef AXError (*AXUIElementGetWindowFunction)(AXUIElementRef, uint32_t *);
+
+static AXUIElementGetWindowFunction ax_window_id_function(void) {
+    return (AXUIElementGetWindowFunction) dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+}
+
+static NSArray<NSNumber *> *space_assigned_window_ids_for_pid(pid_t pid) {
+    CFArrayRef raw = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(raw);
+    NSMutableOrderedSet<NSNumber *> *ids = [NSMutableOrderedSet orderedSet];
+
+    for (NSDictionary *window in windows) {
+        if ([window[(id) kCGWindowOwnerPID] intValue] != pid ||
+            [window[(id) kCGWindowLayer] intValue] != 0) {
+            continue;
+        }
+
+        NSNumber *wid = window[(id) kCGWindowNumber];
+        if (wid && space_ids_for_window(wid.unsignedIntValue).count > 0) {
+            [ids addObject:wid];
+        }
+    }
+
+    return ids.array;
+}
+
+static NSArray<NSNumber *> *accessibility_window_ids_for_pid(pid_t pid) {
+    AXUIElementGetWindowFunction get_window = ax_window_id_function();
+    if (!get_window) return @[];
+
+    AXUIElementRef application = AXUIElementCreateApplication(pid);
+    CFTypeRef raw_windows = NULL;
+    AXError error = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute, &raw_windows);
+    CFRelease(application);
+    if (error != kAXErrorSuccess || !raw_windows) return @[];
+    if (CFGetTypeID(raw_windows) != CFArrayGetTypeID()) {
+        CFRelease(raw_windows);
+        return @[];
+    }
+
+    NSArray *windows = CFBridgingRelease(raw_windows);
+    NSMutableOrderedSet<NSNumber *> *ids = [NSMutableOrderedSet orderedSet];
+    for (id value in windows) {
+        AXUIElementRef window = (__bridge AXUIElementRef) value;
+        uint32_t wid = 0;
+        if (get_window(window, &wid) == kAXErrorSuccess && wid != 0 &&
+            space_ids_for_window(wid).count > 0) {
+            [ids addObject:@(wid)];
+        }
+    }
+    return ids.array;
+}
+
+static NSArray<NSNumber *> *movable_window_ids_for_application(pid_t pid) {
+    NSArray<NSNumber *> *ax_ids = accessibility_window_ids_for_pid(pid);
+    return ax_ids.count > 0 ? ax_ids : space_assigned_window_ids_for_pid(pid);
+}
+
+typedef NS_ENUM(NSInteger, BridgedMoveResult) {
+    BridgedMoveUnavailable,
+    BridgedMoveSucceeded,
+    BridgedMoveSticky,
+    BridgedMoveFailed,
+};
+
+static id perform_wm_bridge_operation(id operation) {
+    SEL selector = sel_registerName("performWithWMBridgeDelegate");
+    if (!operation || ![operation respondsToSelector:selector]) return nil;
+    return ((id (*)(id, SEL)) objc_msgSend)(operation, selector);
+}
+
+static BridgedMoveResult move_window_via_bridge(uint32_t wid, uint64_t sid) {
+    Class operation_class = NSClassFromString(@"SLSBridgedMoveWindowsToManagedSpaceOperation");
+    SEL initializer = sel_registerName("initWithWindows:spaceID:");
+    SEL performer = sel_registerName("performWithWMBridgeDelegate");
+    if (!operation_class ||
+        ![operation_class instancesRespondToSelector:initializer] ||
+        ![operation_class instancesRespondToSelector:performer]) {
+        return BridgedMoveUnavailable;
+    }
+
+    id allocated = ((id (*)(id, SEL)) objc_msgSend)((id) operation_class, sel_registerName("alloc"));
+    id operation = ((id (*)(id, SEL, id, uint64_t)) objc_msgSend)(
+        allocated, initializer, @[@(wid)], sid);
+    if (!operation || !perform_wm_bridge_operation(operation)) {
+        return BridgedMoveFailed;
+    }
+
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        NSArray<NSNumber *> *spaces = space_ids_for_window(wid);
+        if (spaces.count == 1 && [spaces containsObject:@(sid)]) {
+            return BridgedMoveSucceeded;
+        }
+        if (spaces.count > 1 && [spaces containsObject:@(sid)]) {
+            return BridgedMoveSticky;
+        }
+        usleep(20000);
+    }
+
+    return BridgedMoveFailed;
+}
+
 static NSArray<NSDictionary *> *space_records_for_display(NSString *display_uuid) {
     NSMutableArray<NSDictionary *> *records = [NSMutableArray array];
     for (NSDictionary *display_info in managed_display_spaces()) {
         NSString *candidate = display_info[@"Display Identifier"];
-        if (display_uuid && ![candidate isEqualToString:display_uuid]) continue;
+        if (display_uuid && !display_identifiers_match(candidate, display_uuid)) continue;
 
         NSDictionary *current_space = display_info[@"Current Space"];
         uint64_t current_sid = [current_space[@"ManagedSpaceID"] unsignedLongLongValue];
@@ -159,15 +287,176 @@ static void command_list_windows(void) {
         if (layer != 0) continue;
 
         NSNumber *wid = window[(id) kCGWindowNumber];
+        pid_t pid = [window[(id) kCGWindowOwnerPID] intValue];
         NSString *owner = window[(id) kCGWindowOwnerName] ?: @"";
         NSString *title = window[(id) kCGWindowName] ?: @"";
+        NSRunningApplication *application =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        NSString *bundle_id = application.bundleIdentifier ?: @"";
         NSDictionary *bounds = window[(id) kCGWindowBounds] ?: @{};
 
-        printf("window_id=%u owner=%s title=%s bounds=%s\n",
+        printf("window_id=%u pid=%d bundle_id=%s owner=%s title=%s bounds=%s\n",
                wid.unsignedIntValue,
+               pid,
+               bundle_id.UTF8String,
                owner.UTF8String,
                title.UTF8String,
                [[bounds description] UTF8String]);
+    }
+}
+
+static void command_list_apps(void) {
+    NSArray<NSRunningApplication *> *applications =
+        [[NSWorkspace sharedWorkspace].runningApplications
+            sortedArrayUsingComparator:^NSComparisonResult(NSRunningApplication *left,
+                                                            NSRunningApplication *right) {
+                return [(left.localizedName ?: @"")
+                    localizedCaseInsensitiveCompare:(right.localizedName ?: @"")];
+            }];
+
+    for (NSRunningApplication *application in applications) {
+        if (application.activationPolicy != NSApplicationActivationPolicyRegular ||
+            application.terminated) {
+            continue;
+        }
+
+        NSArray<NSNumber *> *window_ids =
+            space_assigned_window_ids_for_pid(application.processIdentifier);
+        NSMutableArray<NSString *> *id_strings = [NSMutableArray arrayWithCapacity:window_ids.count];
+        for (NSNumber *wid in window_ids) {
+            [id_strings addObject:wid.stringValue];
+        }
+
+        printf("pid=%d name=%s bundle_id=%s active=%s hidden=%s windows=%s\n",
+               application.processIdentifier,
+               (application.localizedName ?: @"").UTF8String,
+               (application.bundleIdentifier ?: @"").UTF8String,
+               application.active ? "yes" : "no",
+               application.hidden ? "yes" : "no",
+               [[id_strings componentsJoinedByString:@","] UTF8String]);
+    }
+}
+
+static uint32_t frontmost_window_id(void) {
+    NSRunningApplication *frontmost = [NSWorkspace sharedWorkspace].frontmostApplication;
+    if (!frontmost) return 0;
+
+    AXUIElementRef application = AXUIElementCreateApplication(frontmost.processIdentifier);
+    CFTypeRef focused_value = NULL;
+    AXError error = AXUIElementCopyAttributeValue(
+        application, kAXFocusedWindowAttribute, &focused_value);
+    CFRelease(application);
+
+    if (error == kAXErrorSuccess && focused_value) {
+        AXUIElementGetWindowFunction get_window = ax_window_id_function();
+        uint32_t wid = 0;
+        if (get_window &&
+            get_window((AXUIElementRef) focused_value, &wid) == kAXErrorSuccess &&
+            wid != 0) {
+            CFRelease(focused_value);
+            return wid;
+        }
+        CFRelease(focused_value);
+    }
+
+    CGWindowListOption options =
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    CFArrayRef raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID);
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(raw);
+    uint32_t first_layer_zero_window = 0;
+    uint32_t largest_window = 0;
+    CGFloat largest_area = 0.0;
+
+    for (NSDictionary *window in windows) {
+        if ([window[(id) kCGWindowOwnerPID] intValue] != frontmost.processIdentifier ||
+            [window[(id) kCGWindowLayer] intValue] != 0) {
+            continue;
+        }
+
+        uint32_t wid = [window[(id) kCGWindowNumber] unsignedIntValue];
+        if (!first_layer_zero_window) first_layer_zero_window = wid;
+
+        CGRect bounds = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation(
+                (__bridge CFDictionaryRef) window[(id) kCGWindowBounds], &bounds)) {
+            continue;
+        }
+
+        CGFloat area = bounds.size.width * bounds.size.height;
+        if (area > largest_area) {
+            largest_area = area;
+            largest_window = wid;
+        }
+
+        // CGWindowList includes tiny helper surfaces owned by otherwise normal
+        // applications. Preserve z-order, but skip those when AX permission is
+        // unavailable and we have to infer the focused window.
+        if (bounds.size.width >= 100.0 && bounds.size.height >= 100.0) {
+            return wid;
+        }
+    }
+
+    return largest_window ?: first_layer_zero_window;
+}
+
+static NSRunningApplication *running_application_for_selector(NSString *bundle_id,
+                                                               pid_t pid,
+                                                               NSString *name) {
+    NSMutableArray<NSRunningApplication *> *matches = [NSMutableArray array];
+    for (NSRunningApplication *application in [NSWorkspace sharedWorkspace].runningApplications) {
+        if (application.terminated) continue;
+
+        BOOL match = NO;
+        if (bundle_id) {
+            match = [application.bundleIdentifier isEqualToString:bundle_id];
+        } else if (pid) {
+            match = application.processIdentifier == pid;
+        } else if (name) {
+            match = [application.localizedName caseInsensitiveCompare:name] == NSOrderedSame;
+        }
+        if (match) [matches addObject:application];
+    }
+
+    if (matches.count > 1) {
+        fail([NSString stringWithFormat:
+            @"application selector matched %lu processes; use --pid to select one",
+            (unsigned long) matches.count]);
+    }
+    return matches.firstObject;
+}
+
+static BOOL open_application_without_activation(NSString *bundle_id) {
+    NSURL *url = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bundle_id];
+    if (!url) return NO;
+
+    NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+    configuration.activates = NO;
+    configuration.addsToRecentItems = NO;
+    [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
+                                          configuration:configuration
+                                      completionHandler:nil];
+    return YES;
+}
+
+static NSArray<NSNumber *> *wait_for_movable_windows(pid_t pid) {
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        NSArray<NSNumber *> *window_ids = movable_window_ids_for_application(pid);
+        if (window_ids.count > 0) return window_ids;
+        usleep(100000);
+    }
+    return @[];
+}
+
+static void unhide_application_and_wait(NSRunningApplication *application) {
+    if (!application.hidden) return;
+
+    [application unhide];
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        NSRunningApplication *current =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:
+                application.processIdentifier];
+        if (current && !current.hidden) return;
+        usleep(20000);
     }
 }
 
@@ -196,6 +485,65 @@ static uint64_t resolve_space_id_from_index(uint32_t wid, NSInteger requested_in
 
     fail([NSString stringWithFormat:@"no user space %ld found on display %@", (long) requested_index, display_uuid]);
     return 0;
+}
+
+static uint64_t resolve_current_space_id(uint32_t wid, NSString *display_override) {
+    NSString *display_uuid = display_override ?: window_display_uuid(wid);
+    if (!display_uuid) {
+        fail(@"unable to determine the window's display");
+    }
+
+    for (NSDictionary *record in space_records_for_display(display_uuid)) {
+        if (![record[@"current"] boolValue]) continue;
+        if (![record[@"type"] isEqualToString:@"user"]) {
+            fail(@"the current Space is not a regular desktop Space");
+        }
+        return [record[@"space_id"] unsignedLongLongValue];
+    }
+
+    fail([NSString stringWithFormat:@"no current Space found on display %@", display_uuid]);
+    return 0;
+}
+
+static pid_t window_owner_pid(uint32_t wid) {
+    CFArrayRef raw = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(raw);
+    NSDictionary *window = windows.firstObject;
+    return [window[(id) kCGWindowOwnerPID] intValue];
+}
+
+static BOOL focus_window(uint32_t wid) {
+    pid_t pid = window_owner_pid(wid);
+    NSRunningApplication *application =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!application) return NO;
+
+    BOOL activated = [application activateWithOptions:0];
+    AXUIElementGetWindowFunction get_window = ax_window_id_function();
+    if (!get_window) return activated;
+
+    AXUIElementRef ax_application = AXUIElementCreateApplication(pid);
+    CFTypeRef raw_windows = NULL;
+    AXError error = AXUIElementCopyAttributeValue(
+        ax_application, kAXWindowsAttribute, &raw_windows);
+    CFRelease(ax_application);
+    if (error != kAXErrorSuccess || !raw_windows) return activated;
+    if (CFGetTypeID(raw_windows) != CFArrayGetTypeID()) {
+        CFRelease(raw_windows);
+        return activated;
+    }
+
+    NSArray *windows = CFBridgingRelease(raw_windows);
+    for (id value in windows) {
+        AXUIElementRef window = (__bridge AXUIElementRef) value;
+        uint32_t candidate = 0;
+        if (get_window(window, &candidate) != kAXErrorSuccess || candidate != wid) {
+            continue;
+        }
+        return AXUIElementPerformAction(window, kAXRaiseAction) == kAXErrorSuccess || activated;
+    }
+
+    return activated;
 }
 
 static int connect_payload_socket(void) {
@@ -415,6 +763,35 @@ static void ensure_payload_loaded(NSString *payload_path) {
     fail(@"payload injection completed but the Dock payload socket never came up");
 }
 
+static void command_move_window(uint32_t wid, uint64_t sid, NSString *payload_path) {
+    BridgedMoveResult bridged_result = move_window_via_bridge(wid, sid);
+    if (bridged_result == BridgedMoveSucceeded) {
+        printf("moved window %u to space %llu using the WindowServer bridge\n", wid, sid);
+        return;
+    }
+
+    if (bridged_result == BridgedMoveSticky) {
+        fail([NSString stringWithFormat:
+            @"window %u remains assigned to multiple Spaces after the move request; it is sticky and cannot be restricted to one Space without changing its WindowServer tags",
+            wid]);
+    }
+
+    if (bridged_result == BridgedMoveFailed) {
+        fail([NSString stringWithFormat:
+            @"the WindowServer bridge accepted the move but window %u was not observed on space %llu",
+            wid, sid]);
+    }
+
+    ensure_payload_loaded(payload_path);
+    NSString *reply = send_payload_command(
+        [NSString stringWithFormat:@"move %u %llu", wid, sid]);
+    if (!reply || ![reply hasPrefix:@"ok"]) {
+        fail([NSString stringWithFormat:
+            @"move failed through the legacy Dock payload, reply: %@", reply ?: @"<none>"]);
+    }
+    printf("moved window %u to space %llu using the legacy Dock payload\n", wid, sid);
+}
+
 static uint32_t parse_u32(const char *value, const char *flag) {
     char *end = NULL;
     unsigned long parsed = strtoul(value, &end, 10);
@@ -436,10 +813,14 @@ static uint64_t parse_u64(const char *value, const char *flag) {
 static void usage(void) {
     puts("dockmove commands:");
     puts("  list-spaces");
+    puts("  list-apps");
     puts("  list-windows");
     puts("  window-space --window-id <id>");
     puts("  inject");
-    puts("  move-window --window-id <id> (--space-id <sid> | --space-index <n>) [--display-uuid <uuid>]");
+    puts("  move-window --window-id <id> (--space-id <sid|current> | --space-index <n|current> | --space current) [--display-uuid <uuid>] [--focus]");
+    puts("  move-frontmost (--space-id <sid|current> | --space-index <n|current> | --space current) [--display-uuid <uuid>] [--focus]");
+    puts("  move-app (--bundle-id <id> | --pid <pid> | --name <name>) (--space-id <sid|current> | --space-index <n|current> | --space current) [--display-uuid <uuid>] [--open] [--focus]");
+    puts("  toggle-app (--bundle-id <id> | --pid <pid> | --name <name>) [--display-uuid <uuid>]");
 }
 
 int main(int argc, const char *argv[]) {
@@ -462,6 +843,11 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
 
+        if ([command isEqualToString:@"list-apps"]) {
+            command_list_apps();
+            return 0;
+        }
+
         if ([command isEqualToString:@"window-space"]) {
             uint32_t wid = 0;
             for (int i = 2; i < argc; i += 2) {
@@ -481,41 +867,174 @@ int main(int argc, const char *argv[]) {
             return inject_payload(payload_path);
         }
 
-        if ([command isEqualToString:@"move-window"]) {
-            uint32_t wid = 0;
+        if ([command isEqualToString:@"move-window"] ||
+            [command isEqualToString:@"move-frontmost"] ||
+            [command isEqualToString:@"move-app"] ||
+            [command isEqualToString:@"toggle-app"]) {
+            BOOL frontmost = [command isEqualToString:@"move-frontmost"];
+            BOOL toggle_app_command = [command isEqualToString:@"toggle-app"];
+            BOOL move_app = [command isEqualToString:@"move-app"] || toggle_app_command;
+            uint32_t wid = frontmost ? frontmost_window_id() : 0;
             uint64_t sid = 0;
             NSInteger space_index = 0;
+            BOOL current_space = toggle_app_command;
+            BOOL focus_after_move = toggle_app_command;
+            BOOL open_application = toggle_app_command;
+            BOOL toggle_application = toggle_app_command;
             NSString *display_uuid = nil;
+            NSString *bundle_id = nil;
+            NSString *application_name = nil;
+            pid_t application_pid = 0;
 
-            for (int i = 2; i < argc; i += 2) {
-                if (i + 1 >= argc) fail(@"missing value for move-window flag");
+            for (int i = 2; i < argc;) {
+                if (strcmp(argv[i], "--focus") == 0) {
+                    focus_after_move = YES;
+                    i += 1;
+                    continue;
+                }
+                if (strcmp(argv[i], "--open") == 0) {
+                    if (!move_app) fail(@"--open is valid only for move-app");
+                    open_application = YES;
+                    i += 1;
+                    continue;
+                }
+                if (i + 1 >= argc) {
+                    fail([NSString stringWithFormat:@"missing value for %@ flag", command]);
+                }
+
+                NSString *value = [NSString stringWithUTF8String:argv[i + 1]];
                 if (strcmp(argv[i], "--window-id") == 0) {
+                    if (frontmost || move_app) {
+                        fail(@"--window-id is valid only for move-window");
+                    }
                     wid = parse_u32(argv[i + 1], "--window-id");
+                } else if (strcmp(argv[i], "--bundle-id") == 0) {
+                    if (!move_app) fail(@"--bundle-id is valid only for move-app");
+                    bundle_id = value;
+                } else if (strcmp(argv[i], "--pid") == 0) {
+                    if (!move_app) fail(@"--pid is valid only for move-app");
+                    application_pid = (pid_t) parse_u32(argv[i + 1], "--pid");
+                } else if (strcmp(argv[i], "--name") == 0) {
+                    if (!move_app) fail(@"--name is valid only for move-app");
+                    application_name = value;
                 } else if (strcmp(argv[i], "--space-id") == 0) {
-                    sid = parse_u64(argv[i + 1], "--space-id");
+                    if ([value isEqualToString:@"current"]) {
+                        current_space = YES;
+                    } else {
+                        sid = parse_u64(argv[i + 1], "--space-id");
+                    }
                 } else if (strcmp(argv[i], "--space-index") == 0) {
-                    space_index = (NSInteger) parse_u64(argv[i + 1], "--space-index");
+                    if ([value isEqualToString:@"current"]) {
+                        current_space = YES;
+                    } else {
+                        space_index = (NSInteger) parse_u64(argv[i + 1], "--space-index");
+                    }
+                } else if (strcmp(argv[i], "--space") == 0) {
+                    if ([value isEqualToString:@"current"]) {
+                        current_space = YES;
+                    } else {
+                        space_index = (NSInteger) parse_u64(argv[i + 1], "--space");
+                    }
                 } else if (strcmp(argv[i], "--display-uuid") == 0) {
-                    display_uuid = [NSString stringWithUTF8String:argv[i + 1]];
+                    display_uuid = value;
                 } else {
                     fail([NSString stringWithFormat:@"unknown flag: %s", argv[i]]);
                 }
+                i += 2;
             }
 
-            if (!wid) fail(@"--window-id is required");
-            if ((sid == 0) == (space_index == 0)) {
-                fail(@"specify exactly one of --space-id or --space-index");
+            NSArray<NSNumber *> *application_window_ids = nil;
+            NSRunningApplication *application = nil;
+            if (move_app) {
+                NSInteger selector_count = (bundle_id ? 1 : 0) +
+                    (application_pid ? 1 : 0) + (application_name ? 1 : 0);
+                if (selector_count != 1) {
+                    fail(@"move-app requires exactly one of --bundle-id, --pid, or --name");
+                }
+
+                application = running_application_for_selector(
+                    bundle_id, application_pid, application_name);
+                if (!application && open_application) {
+                    if (!bundle_id) {
+                        fail(@"--open currently requires --bundle-id");
+                    }
+                    if (!open_application_without_activation(bundle_id)) {
+                        fail([NSString stringWithFormat:
+                            @"could not locate an application with bundle identifier %@", bundle_id]);
+                    }
+                    for (int attempt = 0; attempt < 300 && !application; ++attempt) {
+                        usleep(100000);
+                        application = running_application_for_selector(bundle_id, 0, nil);
+                    }
+                }
+                if (!application) {
+                    fail([NSString stringWithFormat:@"no running application matches %@",
+                          bundle_id ?: (application_name ?:
+                              [NSString stringWithFormat:@"pid %d", application_pid])]);
+                }
+                application_window_ids = open_application
+                    ? wait_for_movable_windows(application.processIdentifier)
+                    : movable_window_ids_for_application(application.processIdentifier);
+                if (application_window_ids.count == 0) {
+                    fail([NSString stringWithFormat:
+                        @"no movable windows found for %@; grant Accessibility permission to dockmove if the application has windows",
+                        application.localizedName ?: @"the application"]);
+                }
+                wid = application_window_ids.firstObject.unsignedIntValue;
             }
-            if (space_index > 0) {
+
+            if (!wid) {
+                fail(frontmost
+                    ? @"unable to determine the frontmost window"
+                    : @"--window-id is required");
+            }
+            NSInteger space_selector_count = (sid ? 1 : 0) + (space_index ? 1 : 0) +
+                (current_space ? 1 : 0);
+            if (space_selector_count != 1) {
+                fail(@"specify exactly one of --space-id, --space-index, or --space current");
+            }
+            if (current_space) {
+                sid = resolve_current_space_id(wid, display_uuid);
+            } else if (space_index > 0) {
                 sid = resolve_space_id_from_index(wid, space_index, display_uuid);
             }
 
-            ensure_payload_loaded(payload_path);
-            NSString *reply = send_payload_command([NSString stringWithFormat:@"move %u %llu", wid, sid]);
-            if (!reply || ![reply hasPrefix:@"ok"]) {
-                fail([NSString stringWithFormat:@"move failed, payload reply: %@", reply ?: @"<none>"]);
+            if (move_app) {
+                if (toggle_application) {
+                    BOOL app_on_target_space = NO;
+                    for (NSNumber *window_id in application_window_ids) {
+                        if ([space_ids_for_window(window_id.unsignedIntValue) containsObject:@(sid)]) {
+                            app_on_target_space = YES;
+                            break;
+                        }
+                    }
+                    if (application.active && app_on_target_space) {
+                        [application hide];
+                        printf("hid app pid=%d bundle_id=%s\n",
+                               application.processIdentifier,
+                               (application.bundleIdentifier ?: @"").UTF8String);
+                        return 0;
+                    }
+                    focus_after_move = YES;
+                }
+
+                for (NSNumber *window_id in application_window_ids) {
+                    command_move_window(window_id.unsignedIntValue, sid, payload_path);
+                }
+                if (toggle_application && application.hidden) {
+                    unhide_application_and_wait(application);
+                }
+                printf("moved app pid=%d bundle_id=%s windows=%lu to space %llu\n",
+                       application.processIdentifier,
+                       (application.bundleIdentifier ?: @"").UTF8String,
+                       (unsigned long) application_window_ids.count,
+                       sid);
+            } else {
+                command_move_window(wid, sid, payload_path);
             }
-            printf("moved window %u to space %llu\n", wid, sid);
+            if (focus_after_move && !focus_window(wid)) {
+                fail([NSString stringWithFormat:@"moved window %u but could not focus it", wid]);
+            }
             return 0;
         }
 

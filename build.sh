@@ -31,6 +31,7 @@ clang "${COMMON_FLAGS[@]}" \
 
 clang "${COMMON_FLAGS[@]}" \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework Foundation \
   -framework CoreGraphics \
   -framework SkyLight \

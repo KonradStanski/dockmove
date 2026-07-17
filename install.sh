@@ -56,24 +56,19 @@ printf 'Binary symlink: %s/dockmove\n' "$BIN_DIR"
 
 cat <<'EOF'
 
-Manual setup still required before injection works:
+No SIP changes or Dock injection are required on current macOS.
 
-1. Boot into Recovery.
-2. Open Utilities > Terminal.
-3. Run:
-   csrutil enable --without fs --without debug --without nvram
-4. Reboot normally.
-5. Run:
-   sudo nvram boot-args=-arm64e_preview_abi
-6. Reboot again.
-7. In System Settings > Desktop & Dock > Mission Control:
-   - Displays have separate Spaces = On
-   - Automatically rearrange Spaces based on most recent use = Off
-8. Inject the payload into Dock:
-   sudo dockmove inject
+Recommended Mission Control settings:
+  - Displays have separate Spaces = On
+  - Automatically rearrange Spaces based on most recent use = Off
 
-Then use:
+Try:
+  dockmove list-apps
   dockmove list-spaces
   dockmove list-windows
+  dockmove move-frontmost --space-index 2
   dockmove move-window --window-id <id> --space-id <sid>
+
+The legacy `sudo dockmove inject` path is retained only as a fallback when the
+normal WindowServer bridge is unavailable.
 EOF

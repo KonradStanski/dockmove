@@ -1,171 +1,212 @@
 # dockmove
 
-`dockmove` is a small CLI for moving a macOS window to another Space on macOS 15
-by executing the move from Dock's process context instead of from an ordinary
-client process.
+`dockmove` is a small CLI for listing macOS applications, windows, and Mission
+Control Spaces, and for moving a window to another Space.
 
-## TL;DR
+On current macOS it performs the move from a normal user process through
+SkyLight's bridged window-management operation. System Integrity Protection can
+remain fully enabled. The older Dock payload remains as a runtime fallback for
+systems where the bridge is unavailable.
 
-If you just want it working, do this:
+## Install
 
-1. Install it:
+Build and install to `/usr/local/bin`:
+
+```sh
+sudo make install
+```
+
+Or install without `sudo`:
+
+```sh
+make install PREFIX="$HOME/.local"
+```
+
+The existing release installer is also supported:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/KonradStanski/dockmove/main/install.sh | sh
 ```
-
-2. Boot into Recovery, open `Utilities > Terminal`, and run:
-
-```sh
-csrutil enable --without fs --without debug --without nvram
-```
-
-3. Reboot normally, then run:
-
-```sh
-sudo nvram boot-args=-arm64e_preview_abi
-```
-
-4. Reboot again.
-
-5. In `System Settings > Desktop & Dock > Mission Control`, set:
-
-- `Displays have separate Spaces` = `On`
-- `Automatically rearrange Spaces based on most recent use` = `Off`
-
-6. Inject the payload into Dock:
-
-```sh
-sudo dockmove inject
-```
-
-7. Find your target window and space:
-
-```sh
-dockmove list-windows
-dockmove list-spaces
-```
-
-8. Move the window:
-
-```sh
-dockmove move-window --window-id 12345 --space-id 17
-```
-
-Or by per-display user-space index:
-
-```sh
-dockmove move-window --window-id 12345 --space-index 3
-```
-
-If Dock restarts, run `sudo dockmove inject` again.
-
-## Why this exists
-
-The older client-side move calls such as `CGSMoveWindowsToManagedSpace` and
-`SLSMoveWindowsToManagedSpace` are still present, but on current macOS they no
-longer reliably move windows when called from a normal process. They still
-appear to work from Dock's WindowServer context, which is the same general
-approach used by yabai's scripting addition.
-
-This repo builds:
-
-- `dockmove`
-- `dockmove-payload.dylib`
-
-The CLI enumerates windows and spaces, injects a small payload into Dock, and
-then asks that payload to perform `SLSMoveWindowsToManagedSpace` over a local
-Unix socket.
-
-## Current scope
-
-- Apple Silicon only
-- macOS 15 / Sequoia target
-- minimal release engineering
-- no Accessibility dependency for the current command surface
-
-## Quick install
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/KonradStanski/dockmove/main/install.sh | sh
-```
-
-From source:
-
-```sh
-./build.sh
-```
-
-## Required manual setup
-
-This part cannot be automated by an install script. Dock injection needs the
-same class of SIP relaxation that yabai's scripting addition uses.
-
-### 1. Relax SIP in Recovery
-
-Boot into Recovery, open `Utilities > Terminal`, then run:
-
-```sh
-csrutil enable --without fs --without debug --without nvram
-```
-
-Reboot normally, then run:
-
-```sh
-sudo nvram boot-args=-arm64e_preview_abi
-```
-
-Reboot again.
-
-### 2. Set the relevant macOS Space settings
-
-In `System Settings > Desktop & Dock > Mission Control`:
-
-- `Displays have separate Spaces` = `On`
-- `Automatically rearrange Spaces based on most recent use` = `Off`
 
 ## Usage
 
-Inject the payload into Dock:
+List running GUI applications, their process IDs, and movable window IDs:
+
+```sh
+dockmove list-apps
+```
+
+List individual windows and Spaces:
+
+```sh
+dockmove list-windows
+dockmove list-spaces
+dockmove window-space --window-id 12345
+```
+
+Move a specific window by its per-display, 1-based desktop index:
+
+```sh
+dockmove move-window --window-id 12345 --space-index 3
+```
+
+Or move it by the internal Space ID reported by `list-spaces`:
+
+```sh
+dockmove move-window --window-id 12345 --space-id 17
+```
+
+Move the frontmost window, which is convenient for global hotkeys:
+
+```sh
+dockmove move-frontmost --space-index 3
+```
+
+Move every movable window belonging to an application without bringing it to
+the front:
+
+```sh
+dockmove move-app --bundle-id md.obsidian --space-index 3
+```
+
+`current` is accepted by every move command. It selects the current regular
+desktop Space on the window's display:
+
+```sh
+dockmove move-app --bundle-id md.obsidian --space current
+```
+
+Add `--focus` to switch to and raise the moved window after the move:
+
+```sh
+dockmove move-app --bundle-id md.obsidian --space current --focus
+```
+
+`--open` launches a missing application in the background before waiting for
+its window, moving it, and focusing it. It requires `--bundle-id`:
+
+```sh
+dockmove move-app --bundle-id md.obsidian --open --space current --focus
+```
+
+`toggle-app` is the hotkey-oriented subcommand: if the app is already
+focused on the current Space, DockMove hides it. Otherwise it launches the app
+if needed, moves it to the current Space, and focuses it:
+
+```sh
+dockmove toggle-app --bundle-id md.obsidian
+```
+
+`--pid` and `--name` are also available when a bundle identifier is not
+convenient:
+
+```sh
+dockmove move-app --name "Obsidian" --space-id 17
+```
+
+## Hotkeys
+
+For `skhd`, a direct binding looks like:
+
+```text
+alt + shift - 1 : /usr/local/bin/dockmove move-frontmost --space-index 1
+alt + shift - 2 : /usr/local/bin/dockmove move-frontmost --space-index 2
+alt + shift - 3 : /usr/local/bin/dockmove move-frontmost --space-index 3
+```
+
+Hammerspoon can pass the focused window ID explicitly:
+
+```lua
+local function moveFocusedWindowToSpace(index)
+  local window = hs.window.focusedWindow()
+  if not window then return end
+
+  hs.task.new("/usr/local/bin/dockmove", nil, {
+    "move-window",
+    "--window-id", tostring(window:id()),
+    "--space-index", tostring(index),
+  }):start()
+end
+
+hs.hotkey.bind({"alt", "shift"}, "1", function()
+  moveFocusedWindowToSpace(1)
+end)
+
+hs.hotkey.bind({"alt", "shift"}, "2", function()
+  moveFocusedWindowToSpace(2)
+end)
+```
+
+## How it works
+
+The old client-side calls such as `SLSMoveWindowsToManagedSpace` stopped moving
+arbitrary windows reliably on newer macOS releases. Current SkyLight contains
+`SLSBridgedMoveWindowsToManagedSpaceOperation`, which asks WindowServer's window
+management bridge to perform the operation on behalf of a normal process.
+`dockmove` discovers that Objective-C class and its selectors at runtime, submits
+the move, and verifies the window's resulting Space assignment.
+
+This path was verified on macOS 26.5.2 with:
+
+- full SIP enabled
+- no root privileges
+- no Dock injection
+- no Accessibility permission for an explicit window ID
+
+`move-frontmost` first tries Accessibility to identify the focused window and
+falls back to the frontmost application's top on-screen Core Graphics window.
+`move-app` uses Accessibility to enumerate the application's real windows
+without activating it, then falls back to the Space-assigned Core Graphics
+windows when Accessibility is unavailable. The move itself does not use
+Accessibility.
+
+## Legacy Dock fallback
+
+If the bridged operation is absent, `move-window` falls back to the original
+Dock payload. That path requires partial SIP relaxation, the arm64e preview ABI
+boot argument, and injection with:
 
 ```sh
 sudo dockmove inject
 ```
 
-Inspect windows and spaces:
+Do not weaken SIP on a current system just for `dockmove`; confirm that the
+normal bridged move actually reports itself unavailable first.
 
-```sh
-dockmove list-spaces
-dockmove list-windows
-dockmove window-space --window-id 12345
-```
+## Recommended Mission Control settings
 
-Move a window:
+In `System Settings > Desktop & Dock > Mission Control`:
 
-```sh
-dockmove move-window --window-id 12345 --space-id 17
-dockmove move-window --window-id 12345 --space-index 3
-```
+- turn on `Displays have separate Spaces`
+- turn off `Automatically rearrange Spaces based on most recent use`
 
-If Dock restarts, inject again.
+The second setting keeps numeric Space indexes stable.
+
+## Current scope
+
+- Apple Silicon
+- current macOS releases; bridge capability is detected at runtime
+- local GUI sessions, not SSH-only sessions
+- regular desktop Spaces; native fullscreen Spaces are not move targets
+- windows already assigned to multiple Spaces are sticky; DockMove reports them
+  rather than pretending it restricted them to one Space
 
 ## Development
 
-Build locally:
+Build:
 
 ```sh
-./build.sh
+make
+```
+
+Stage an installation without modifying the host:
+
+```sh
+make install DESTDIR=/tmp/dockmove-stage PREFIX=/usr/local
 ```
 
 Create a release archive:
 
 ```sh
-./scripts/package.sh v0.1.0
+./scripts/package.sh v0.2.0
 ```
-
-## Notes
-
-- Run the tool from a local GUI session, not over SSH.
-- `move-window` can auto-inject if the payload is missing, but that still
-  requires the same privileges as `dockmove inject`.
-- The CI workflow builds on `macos-15`.
