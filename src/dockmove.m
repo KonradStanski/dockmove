@@ -447,17 +447,23 @@ static NSArray<NSNumber *> *wait_for_movable_windows(pid_t pid) {
     return @[];
 }
 
-static void unhide_application_and_wait(NSRunningApplication *application) {
-    if (!application.hidden) return;
+static NSRunningApplication *application_for_pid(pid_t pid) {
+    return [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+}
 
-    [application unhide];
+// Hiding and unhiding are asynchronous. In particular, Chrome-hosted apps can
+// report an unhidden process before their windows are usable again, so callers
+// must refresh their window list after this succeeds.
+static BOOL unhide_application_and_wait(pid_t pid) {
     for (int attempt = 0; attempt < 50; ++attempt) {
-        NSRunningApplication *current =
-            [NSRunningApplication runningApplicationWithProcessIdentifier:
-                application.processIdentifier];
-        if (current && !current.hidden) return;
-        usleep(20000);
+        NSRunningApplication *current = application_for_pid(pid);
+        if (!current || current.terminated) return NO;
+        if (!current.hidden) return YES;
+
+        [current unhide];
+        usleep(40000);
     }
+    return NO;
 }
 
 static void command_window_space(uint32_t wid) {
@@ -518,7 +524,9 @@ static BOOL focus_window(uint32_t wid) {
         [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!application) return NO;
 
-    BOOL activated = [application activateWithOptions:0];
+    // Explicitly take focus back from the hotkey host (skhd), rather than
+    // relying on normal activation policy to do it eventually.
+    BOOL activated = [application activateWithOptions:(NSApplicationActivationOptions)2];
     AXUIElementGetWindowFunction get_window = ax_window_id_function();
     if (!get_window) return activated;
 
@@ -544,6 +552,25 @@ static BOOL focus_window(uint32_t wid) {
     }
 
     return activated;
+}
+
+static BOOL focus_application_window_with_retries(pid_t pid, uint32_t preferred_wid) {
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        NSRunningApplication *application = application_for_pid(pid);
+        if (!application || application.terminated) return NO;
+        if (application.hidden && !unhide_application_and_wait(pid)) return NO;
+
+        NSArray<NSNumber *> *window_ids = movable_window_ids_for_application(pid);
+        uint32_t wid = [window_ids containsObject:@(preferred_wid)]
+            ? preferred_wid
+            : window_ids.firstObject.unsignedIntValue;
+        if (wid) focus_window(wid);
+
+        NSRunningApplication *frontmost = [NSWorkspace sharedWorkspace].frontmostApplication;
+        if (frontmost.processIdentifier == pid) return YES;
+        usleep(50000);
+    }
+    return NO;
 }
 
 static int connect_payload_socket(void) {
@@ -972,6 +999,16 @@ int main(int argc, const char *argv[]) {
                           bundle_id ?: (application_name ?:
                               [NSString stringWithFormat:@"pid %d", application_pid])]);
                 }
+                if (toggle_application && application.hidden) {
+                    if (!unhide_application_and_wait(application.processIdentifier)) {
+                        fail([NSString stringWithFormat:@"could not unhide %@",
+                              application.localizedName ?: @"the application"]);
+                    }
+                    application = application_for_pid(application.processIdentifier);
+                    if (!application || application.terminated) {
+                        fail(@"application terminated while being unhidden");
+                    }
+                }
                 application_window_ids = open_application
                     ? wait_for_movable_windows(application.processIdentifier)
                     : movable_window_ids_for_application(application.processIdentifier);
@@ -1021,9 +1058,6 @@ int main(int argc, const char *argv[]) {
                 for (NSNumber *window_id in application_window_ids) {
                     command_move_window(window_id.unsignedIntValue, sid, payload_path);
                 }
-                if (toggle_application && application.hidden) {
-                    unhide_application_and_wait(application);
-                }
                 printf("moved app pid=%d bundle_id=%s windows=%lu to space %llu\n",
                        application.processIdentifier,
                        (application.bundleIdentifier ?: @"").UTF8String,
@@ -1032,7 +1066,11 @@ int main(int argc, const char *argv[]) {
             } else {
                 command_move_window(wid, sid, payload_path);
             }
-            if (focus_after_move && !focus_window(wid)) {
+            BOOL focused = !focus_after_move ||
+                (toggle_application
+                    ? focus_application_window_with_retries(application.processIdentifier, wid)
+                    : focus_window(wid));
+            if (!focused) {
                 fail([NSString stringWithFormat:@"moved window %u but could not focus it", wid]);
             }
             return 0;
