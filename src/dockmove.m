@@ -264,6 +264,27 @@ static NSArray<NSDictionary *> *space_records_for_display(NSString *display_uuid
     return records;
 }
 
+static NSArray<NSDictionary *> *space_records_for_window(uint32_t wid,
+                                                          NSString *display_uuid,
+                                                          BOOL explicit_display) {
+    NSArray<NSDictionary *> *records = space_records_for_display(display_uuid);
+    if (records.count > 0 || explicit_display) return records;
+
+    // SkyLight can name a managed display "Main" while identifying its windows
+    // by UUID. A window's assigned Space identifies the display in that case.
+    NSSet<NSNumber *> *window_spaces = [NSSet setWithArray:space_ids_for_window(wid)];
+    NSString *matched_display = nil;
+    for (NSDictionary *record in space_records_for_display(nil)) {
+        if (![window_spaces containsObject:record[@"space_id"]]) continue;
+        NSString *candidate = record[@"display_uuid"];
+        if (matched_display && ![matched_display isEqualToString:candidate]) {
+            return @[];
+        }
+        matched_display = candidate;
+    }
+    return matched_display ? space_records_for_display(matched_display) : records;
+}
+
 static void command_list_spaces(void) {
     for (NSDictionary *record in space_records_for_display(nil)) {
         NSString *user_index = record[@"user_index"] == [NSNull null]
@@ -482,7 +503,8 @@ static uint64_t resolve_space_id_from_index(uint32_t wid, NSInteger requested_in
         fail(@"unable to determine the window's display");
     }
 
-    for (NSDictionary *record in space_records_for_display(display_uuid)) {
+    for (NSDictionary *record in space_records_for_window(wid, display_uuid,
+                                                           display_override != nil)) {
         NSNumber *user_index = record[@"user_index"];
         if (user_index != (id) [NSNull null] && user_index.integerValue == requested_index) {
             return [record[@"space_id"] unsignedLongLongValue];
@@ -499,7 +521,8 @@ static uint64_t resolve_current_space_id(uint32_t wid, NSString *display_overrid
         fail(@"unable to determine the window's display");
     }
 
-    for (NSDictionary *record in space_records_for_display(display_uuid)) {
+    for (NSDictionary *record in space_records_for_window(wid, display_uuid,
+                                                           display_override != nil)) {
         if (![record[@"current"] boolValue]) continue;
         if (![record[@"type"] isEqualToString:@"user"]) {
             fail(@"the current Space is not a regular desktop Space");
