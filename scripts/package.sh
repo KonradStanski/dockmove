@@ -12,8 +12,8 @@ PACKAGE_DIR="$DIST_DIR/$PACKAGE_NAME"
 rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"
 
-cp "$ROOT/build/dockmove" "$PACKAGE_DIR/dockmove"
-cp "$ROOT/build/dockmove-payload.dylib" "$PACKAGE_DIR/dockmove-payload.dylib"
+cp "$ROOT/bazel-bin/dockmove" "$PACKAGE_DIR/dockmove"
+cp "$ROOT/bazel-bin/dockmove-payload.dylib" "$PACKAGE_DIR/dockmove-payload.dylib"
 cp "$ROOT/README.md" "$PACKAGE_DIR/README.md"
 cp "$ROOT/LICENSE" "$PACKAGE_DIR/LICENSE"
 

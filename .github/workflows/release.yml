@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Bazelisk
+        run: brew install bazelisk
+
       - name: Compute version
         id: version
         run: |

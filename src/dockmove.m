@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <libgen.h>
 #include <libproc.h>
 #include <mach/mach.h>
@@ -16,8 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uint64_t CGSSpaceID;
@@ -34,6 +39,7 @@ static const int kCGSSpaceUser = 0;
 static const int kCGSSpaceFullscreen = 4;
 static const int kSpacesMaskAll = 0x7;
 static const uint64_t kSuccessMarker = 0x79616265;
+static const uint64_t kToggleDebounceNanoseconds = 800000000;
 
 static kern_return_t (*g_thread_convert_thread_state)(thread_act_t thread, int direction,
                                                       thread_state_flavor_t flavor,
@@ -184,6 +190,67 @@ static NSArray<NSNumber *> *accessibility_window_ids_for_pid(pid_t pid) {
 static NSArray<NSNumber *> *movable_window_ids_for_application(pid_t pid) {
     NSArray<NSNumber *> *ax_ids = accessibility_window_ids_for_pid(pid);
     return ax_ids.count > 0 ? ax_ids : space_assigned_window_ids_for_pid(pid);
+}
+
+// NSRunningApplication's changing properties are updated on main run-loop turns.
+// Sleeping without running the loop can leave hidden/active and the workspace's
+// application list stale for the entire lifetime of this short-lived process.
+static void wait_for_workspace_update(NSTimeInterval seconds) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+}
+
+static uint64_t monotonic_nanoseconds(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) fail(@"could not read the monotonic clock");
+    return (uint64_t) now.tv_sec * 1000000000 + (uint64_t) now.tv_nsec;
+}
+
+static uint64_t toggle_key_hash(NSString *key) {
+    uint64_t hash = 14695981039346656037ULL;
+    const unsigned char *bytes = (const unsigned char *) key.UTF8String;
+    for (; *bytes; ++bytes) {
+        hash = (hash ^ *bytes) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+// A hotkey can start another dockmove while an earlier reveal is still retrying.
+// Keep only one toggle in flight for each selector, and coalesce nearby repeats.
+static int acquire_toggle_lock(NSString *key) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"dockmove-toggle-%016llx.lock", toggle_key_hash(key)]];
+    int fd = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) fail([NSString stringWithFormat:@"could not open toggle lock: %s", strerror(errno)]);
+
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != getuid()) {
+        close(fd);
+        fail(@"toggle lock is not a regular file owned by this user");
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int error = errno;
+        close(fd);
+        if (error == EWOULDBLOCK) return -1;
+        fail([NSString stringWithFormat:@"could not lock toggle: %s", strerror(error)]);
+    }
+
+    uint64_t previous = 0;
+    uint64_t now = monotonic_nanoseconds();
+    if (pread(fd, &previous, sizeof(previous), 0) == sizeof(previous) &&
+        now >= previous && now - previous < kToggleDebounceNanoseconds) {
+        (void) pwrite(fd, &now, sizeof(now), 0);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void finish_toggle(int fd) {
+    uint64_t now = monotonic_nanoseconds();
+    if (pwrite(fd, &now, sizeof(now), 0) != sizeof(now)) {
+        fprintf(stderr, "could not record toggle time: %s\n", strerror(errno));
+    }
+    close(fd);
 }
 
 typedef NS_ENUM(NSInteger, BridgedMoveResult) {
@@ -463,7 +530,7 @@ static NSArray<NSNumber *> *wait_for_movable_windows(pid_t pid) {
     for (int attempt = 0; attempt < 300; ++attempt) {
         NSArray<NSNumber *> *window_ids = movable_window_ids_for_application(pid);
         if (window_ids.count > 0) return window_ids;
-        usleep(100000);
+        wait_for_workspace_update(0.1);
     }
     return @[];
 }
@@ -476,13 +543,27 @@ static NSRunningApplication *application_for_pid(pid_t pid) {
 // report an unhidden process before their windows are usable again, so callers
 // must refresh their window list after this succeeds.
 static BOOL unhide_application_and_wait(pid_t pid) {
+    NSRunningApplication *application = application_for_pid(pid);
+    if (!application || application.terminated || ![application unhide]) return NO;
+
     for (int attempt = 0; attempt < 50; ++attempt) {
         NSRunningApplication *current = application_for_pid(pid);
         if (!current || current.terminated) return NO;
         if (!current.hidden) return YES;
+        wait_for_workspace_update(0.04);
+    }
+    return NO;
+}
 
-        [current unhide];
-        usleep(40000);
+static BOOL hide_application_and_wait(pid_t pid) {
+    NSRunningApplication *application = application_for_pid(pid);
+    if (!application || application.terminated || ![application hide]) return NO;
+
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        NSRunningApplication *current = application_for_pid(pid);
+        if (!current || current.terminated) return NO;
+        if (current.hidden) return YES;
+        wait_for_workspace_update(0.04);
     }
     return NO;
 }
@@ -547,9 +628,8 @@ static BOOL focus_window(uint32_t wid) {
         [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!application) return NO;
 
-    // Explicitly take focus back from the hotkey host (skhd), rather than
-    // relying on normal activation policy to do it eventually.
-    BOOL activated = [application activateWithOptions:(NSApplicationActivationOptions)2];
+    // Activation is asynchronous; toggle-app verifies the frontmost app below.
+    BOOL activated = [application activateWithOptions:0];
     AXUIElementGetWindowFunction get_window = ax_window_id_function();
     if (!get_window) return activated;
 
@@ -581,7 +661,11 @@ static BOOL focus_application_window_with_retries(pid_t pid, uint32_t preferred_
     for (int attempt = 0; attempt < 40; ++attempt) {
         NSRunningApplication *application = application_for_pid(pid);
         if (!application || application.terminated) return NO;
-        if (application.hidden && !unhide_application_and_wait(pid)) return NO;
+        if (application.hidden) return NO;
+        if (attempt > 0 &&
+            [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier == pid) {
+            return YES;
+        }
 
         NSArray<NSNumber *> *window_ids = movable_window_ids_for_application(pid);
         uint32_t wid = [window_ids containsObject:@(preferred_wid)]
@@ -591,7 +675,7 @@ static BOOL focus_application_window_with_retries(pid_t pid, uint32_t preferred_
 
         NSRunningApplication *frontmost = [NSWorkspace sharedWorkspace].frontmostApplication;
         if (frontmost.processIdentifier == pid) return YES;
-        usleep(50000);
+        wait_for_workspace_update(0.05);
     }
     return NO;
 }
@@ -814,6 +898,12 @@ static void ensure_payload_loaded(NSString *payload_path) {
 }
 
 static void command_move_window(uint32_t wid, uint64_t sid, NSString *payload_path) {
+    NSArray<NSNumber *> *spaces = space_ids_for_window(wid);
+    if (spaces.count == 1 && [spaces containsObject:@(sid)]) {
+        printf("window %u is already on space %llu\n", wid, sid);
+        return;
+    }
+
     BridgedMoveResult bridged_result = move_window_via_bridge(wid, sid);
     if (bridged_result == BridgedMoveSucceeded) {
         printf("moved window %u to space %llu using the WindowServer bridge\n", wid, sid);
@@ -935,6 +1025,7 @@ int main(int argc, const char *argv[]) {
             NSString *bundle_id = nil;
             NSString *application_name = nil;
             pid_t application_pid = 0;
+            int toggle_lock_fd = -1;
 
             for (int i = 2; i < argc;) {
                 if (strcmp(argv[i], "--focus") == 0) {
@@ -995,6 +1086,8 @@ int main(int argc, const char *argv[]) {
 
             NSArray<NSNumber *> *application_window_ids = nil;
             NSRunningApplication *application = nil;
+            BOOL app_was_active = NO;
+            BOOL app_was_hidden = NO;
             if (move_app) {
                 NSInteger selector_count = (bundle_id ? 1 : 0) +
                     (application_pid ? 1 : 0) + (application_name ? 1 : 0);
@@ -1002,8 +1095,27 @@ int main(int argc, const char *argv[]) {
                     fail(@"move-app requires exactly one of --bundle-id, --pid, or --name");
                 }
 
+                if (toggle_application) {
+                    NSString *lock_bundle_id = bundle_id ?:
+                        running_application_for_selector(nil, application_pid,
+                                                         application_name).bundleIdentifier;
+                    NSString *key = lock_bundle_id
+                        ? [@"bundle:" stringByAppendingString:lock_bundle_id]
+                        : (application_name
+                            ? [@"name:" stringByAppendingString:application_name.lowercaseString]
+                            : [NSString stringWithFormat:@"pid:%d", application_pid]);
+                    toggle_lock_fd = acquire_toggle_lock(key);
+                    if (toggle_lock_fd < 0) {
+                        puts("coalesced repeated toggle");
+                        return 0;
+                    }
+                    wait_for_workspace_update(0.02);
+                }
+
                 application = running_application_for_selector(
                     bundle_id, application_pid, application_name);
+                app_was_active = application && application.active;
+                app_was_hidden = application && application.hidden;
                 if (!application && open_application) {
                     if (!bundle_id) {
                         fail(@"--open currently requires --bundle-id");
@@ -1013,7 +1125,7 @@ int main(int argc, const char *argv[]) {
                             @"could not locate an application with bundle identifier %@", bundle_id]);
                     }
                     for (int attempt = 0; attempt < 300 && !application; ++attempt) {
-                        usleep(100000);
+                        wait_for_workspace_update(0.1);
                         application = running_application_for_selector(bundle_id, 0, nil);
                     }
                 }
@@ -1022,7 +1134,7 @@ int main(int argc, const char *argv[]) {
                           bundle_id ?: (application_name ?:
                               [NSString stringWithFormat:@"pid %d", application_pid])]);
                 }
-                if (toggle_application && application.hidden) {
+                if (toggle_application && app_was_hidden) {
                     if (!unhide_application_and_wait(application.processIdentifier)) {
                         fail([NSString stringWithFormat:@"could not unhide %@",
                               application.localizedName ?: @"the application"]);
@@ -1068,11 +1180,16 @@ int main(int argc, const char *argv[]) {
                             break;
                         }
                     }
-                    if (application.active && app_on_target_space) {
-                        [application hide];
+                    if (app_was_active && !app_was_hidden &&
+                        application.active && app_on_target_space) {
+                        if (!hide_application_and_wait(application.processIdentifier)) {
+                            fail([NSString stringWithFormat:@"could not hide %@",
+                                  application.localizedName ?: @"the application"]);
+                        }
                         printf("hid app pid=%d bundle_id=%s\n",
                                application.processIdentifier,
                                (application.bundleIdentifier ?: @"").UTF8String);
+                        finish_toggle(toggle_lock_fd);
                         return 0;
                     }
                     focus_after_move = YES;
@@ -1096,6 +1213,7 @@ int main(int argc, const char *argv[]) {
             if (!focused) {
                 fail([NSString stringWithFormat:@"moved window %u but could not focus it", wid]);
             }
+            if (toggle_application) finish_toggle(toggle_lock_fd);
             return 0;
         }
 

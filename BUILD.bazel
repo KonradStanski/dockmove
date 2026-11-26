@@ -1,0 +1,64 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "objc_library")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+objc_library(
+    name = "dockmove_objc",
+    srcs = ["src/dockmove.m"],
+    alwayslink = True,
+    copts = [
+        "-fobjc-arc",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
+
+cc_binary(
+    name = "dockmove",
+    deps = [":dockmove_objc"],
+    linkopts = [
+        "-F/System/Library/PrivateFrameworks",
+        "-framework", "AppKit",
+        "-framework", "ApplicationServices",
+        "-framework", "Foundation",
+        "-framework", "CoreGraphics",
+        "-framework", "SkyLight",
+    ],
+)
+
+objc_library(
+    name = "dockmove_payload_objc",
+    srcs = ["src/payload.m"],
+    alwayslink = True,
+    copts = [
+        "-fobjc-arc",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
+
+cc_binary(
+    name = "dockmove-payload.dylib",
+    deps = [":dockmove_payload_objc"],
+    linkshared = True,
+    linkopts = [
+        "-F/System/Library/PrivateFrameworks",
+        "-framework", "Foundation",
+        "-framework", "CoreGraphics",
+        "-framework", "SkyLight",
+    ],
+)
+
+sh_binary(
+    name = "install",
+    srcs = ["scripts/install-bazel.sh"],
+    data = [
+        ":dockmove",
+        ":dockmove-payload.dylib",
+    ],
+    args = [
+        "$(location :dockmove)",
+        "$(location :dockmove-payload.dylib)",
+    ],
+)

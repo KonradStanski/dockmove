@@ -11,5 +11,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Install Bazelisk
+        run: brew install bazelisk
       - name: Build
-        run: ./build.sh
+        run: bazel build -c opt //:dockmove //:dockmove-payload.dylib

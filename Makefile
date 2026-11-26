@@ -10,13 +10,12 @@ build:
 	./build.sh
 
 install: build
-	install -d "$(DESTDIR)$(BINDIR)"
-	install -m 755 build/dockmove "$(DESTDIR)$(BINDIR)/dockmove"
-	install -m 755 build/dockmove-payload.dylib "$(DESTDIR)$(BINDIR)/dockmove-payload.dylib"
+	PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DESTDIR="$(DESTDIR)" \
+		./scripts/install-bazel.sh bazel-bin/dockmove bazel-bin/dockmove-payload.dylib
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/dockmove"
 	rm -f "$(DESTDIR)$(BINDIR)/dockmove-payload.dylib"
 
 clean:
-	rm -rf build .tmp
+	bazel clean

@@ -8,19 +8,29 @@ SkyLight's bridged window-management operation. System Integrity Protection can
 remain fully enabled. The older Dock payload remains as a runtime fallback for
 systems where the bridge is unavailable.
 
-## Install
+## Build and install
 
-Build and install to `/usr/local/bin`:
-
-```sh
-sudo make install
-```
-
-Or install without `sudo`:
+Install Bazelisk, then build both artifacts:
 
 ```sh
-make install PREFIX="$HOME/.local"
+brew install bazelisk
+bazel build -c opt //:dockmove //:dockmove-payload.dylib
 ```
+
+Install to your own bin directory:
+
+```sh
+bazel run -c opt //:install -- --prefix "$HOME/.local"
+```
+
+To install to `/usr/local/bin`, build as your user and elevate only the
+copying step:
+
+```sh
+sudo ./scripts/install-bazel.sh bazel-bin/dockmove bazel-bin/dockmove-payload.dylib
+```
+
+The existing `make install` and `./build.sh` commands also use Bazel.
 
 The existing release installer is also supported:
 
@@ -96,6 +106,9 @@ if needed, moves it to the current Space, and focuses it:
 ```sh
 dockmove toggle-app --bundle-id md.obsidian
 ```
+
+Repeated invocations for the same app are coalesced while a toggle is running
+and for 0.8 seconds afterward, so a held or repeated hotkey does not undo it.
 
 `--pid` and `--name` are also available when a bundle identifier is not
 convenient:
@@ -196,13 +209,13 @@ The second setting keeps numeric Space indexes stable.
 Build:
 
 ```sh
-make
+bazel build -c opt //:dockmove //:dockmove-payload.dylib
 ```
 
 Stage an installation without modifying the host:
 
 ```sh
-make install DESTDIR=/tmp/dockmove-stage PREFIX=/usr/local
+bazel run -c opt //:install -- --destdir /tmp/dockmove-stage --prefix /usr/local
 ```
 
 Create a release archive:
